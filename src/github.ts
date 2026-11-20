@@ -88,24 +88,6 @@ async function writeDiskCache(key: string, members: string[]): Promise<void> {
 	await Bun.write(DISK_CACHE_FILE, JSON.stringify(disk)).catch(() => undefined)
 }
 
-const memberCache = new Map<string, Set<string>>()
-export async function getTeamMembers(org: string, slug: string): Promise<Set<string>> {
-	const key = `${org}/${slug}`
-	const cached = memberCache.get(key)
-	if (cached) return cached
-	const hit = (await readDiskCache())[key]
-	if (hit && Date.now() - hit.at < DISK_CACHE_TTL) {
-		const set = new Set(hit.members)
-		memberCache.set(key, set)
-		return set
-	}
-	const r = await $`gh api orgs/${org}/teams/${slug}/members --paginate --jq '.[].login'`.quiet().nothrow()
-	const members = new Set(r.exitCode === 0 ? r.stdout.toString().split('\n').map(l => l.trim()).filter(Boolean) : [])
-	memberCache.set(key, members)
-	if (r.exitCode === 0) await writeDiskCache(key, [...members])
-	return members
-}
-
 export class RateLimitError extends Error {
 	constructor(public readonly resetAt: number) {
 		super(`GitHub rate limit exceeded, resets ${new Date(resetAt).toTimeString().slice(0, 8)}`)
@@ -296,23 +278,25 @@ export function linkStacks(prs: PR[]): PR[] {
 	return ordered
 }
 
-const MAX_REAL_TEAM_SIZE = 50
-
 export async function fetchForReview(repos: string[]): Promise<PR[]> {
 	const me = await getLogin()
 	const orgs = [...new Set(repos.map(r => r.split('/')[0]))]
-	const [requested, reviewed, teammates] = await Promise.all([
+	const [requested, reviewed, myTeams] = await Promise.all([
 		search([...base(repos), 'review-requested:@me'].join(' '), me),
 		search([...base(repos), 'reviewed-by:@me'].join(' '), me),
-		Promise.all(orgs.map(async o => Promise.all((await getTeams(o)).map(t => getTeamMembers(o, t)))))
-			.then(sets => new Set(sets.flat().filter(m => m.size <= MAX_REAL_TEAM_SIZE).flatMap(m => [...m]))),
+		Promise.all(orgs.map(getTeams)).then(all => new Set(all.flat())),
 	])
 	const seen = new Set<string>()
 	const results = [...requested, ...reviewed].filter(pr => !seen.has(pr.url) && seen.add(pr.url))
 	return results
 		.filter(pr => pr.author !== me && pr.myReview !== 'APPROVED' && !pr.isDraft)
-		.filter(pr => pr.pendingUsers.includes(me) || !pr.approvals.some(a => teammates.has(a)))
+		.filter(pr => needsMyReview(pr, me, myTeams))
 		.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+}
+
+export function needsMyReview(pr: PR, me: string, myTeams: Set<string>): boolean {
+	if (pr.pendingUsers.includes(me) || pr.myReview !== null) return true
+	return pr.blockingTeams.some(t => myTeams.has(t))
 }
 
 export async function approve(pr: PR): Promise<string> {
