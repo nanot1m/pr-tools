@@ -6,7 +6,7 @@ export function slackHandle(slug: string): string {
 }
 
 export function nudgeMessage(pr: PR): string {
-	const tags = pr.pendingTeams.map(slackHandle).join(', ')
+	const tags = pr.blockingTeams.map(slackHandle).join(', ')
 	return tags ? `Hi! ${tags}, could you please review ${pr.url}` : `Hi! Could you please review ${pr.url}`
 }
 
@@ -16,7 +16,7 @@ export function batchNudgeMessages(prs: PR[]): string[] {
 	const byTeam = new Map<string, PR[]>()
 	for (const pr of prs) {
 		if (pr.isDraft || pr.ci === 'FAILURE' || pr.ci === 'ERROR') continue
-		for (const team of pr.pendingTeams) {
+		for (const team of pr.blockingTeams) {
 			const list = byTeam.get(team) ?? []
 			list.push(pr)
 			byTeam.set(team, list)

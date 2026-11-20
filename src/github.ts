@@ -21,6 +21,7 @@ export interface PR {
 	approvals: string[]
 	changesRequested: string[]
 	pendingTeams: string[]
+	blockingTeams: string[]
 	pendingUsers: string[]
 	unresolved: Thread[]
 	failedChecks: {name: string; url: string}[]
@@ -148,7 +149,7 @@ const QUERY = `query($q:String!,$after:String){
       author{login}
       repository{nameWithOwner}
       commits(last:1){nodes{commit{statusCheckRollup{state}}}}
-      reviewRequests(first:20){nodes{requestedReviewer{__typename ... on Team{slug} ... on User{login}}}}
+      reviewRequests(first:50){nodes{asCodeOwner requestedReviewer{__typename ... on Team{slug} ... on User{login}}}}
       latestReviews(first:30){nodes{author{login} state}}
       reviewThreads(first:100){nodes{isResolved path comments(first:1){nodes{author{login} body}}}}
     }}
@@ -171,7 +172,7 @@ type Node = {
 	author: {login: string} | null
 	repository: {nameWithOwner: string}
 	commits: {nodes: {commit: {statusCheckRollup: {state: PR['ci']} | null}}[]}
-	reviewRequests: {nodes: {requestedReviewer: {__typename: string; slug?: string; login?: string} | null}[]}
+	reviewRequests: {nodes: {asCodeOwner: boolean; requestedReviewer: {__typename: string; slug?: string; login?: string} | null}[]}
 	latestReviews: {nodes: {author: {login: string}; state: string}[]}
 	reviewThreads: {nodes: {isResolved: boolean; path: string; comments: {nodes: {author: {login: string}; body: string}[]}}[]}
 }
@@ -199,6 +200,7 @@ async function search(q: string, me: string): Promise<PR[]> {
 				approvals: n.latestReviews.nodes.filter(r => r.state === 'APPROVED').map(r => r.author.login),
 				changesRequested: n.latestReviews.nodes.filter(r => r.state === 'CHANGES_REQUESTED').map(r => r.author.login),
 				pendingTeams: n.reviewRequests.nodes.flatMap(r => (r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
+				blockingTeams: n.reviewRequests.nodes.flatMap(r => (r.asCodeOwner && r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
 				pendingUsers: n.reviewRequests.nodes.flatMap(r => (r.requestedReviewer?.__typename === 'User' ? [r.requestedReviewer.login!] : [])),
 				unresolved: n.reviewThreads.nodes.filter(t => !t.isResolved).map(t => ({path: t.path, by: t.comments.nodes[0]?.author.login ?? '?', body: t.comments.nodes[0]?.body ?? ''})),
 				failedChecks: [],
