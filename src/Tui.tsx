@@ -103,6 +103,12 @@ function Spinner() {
 	return <span fg={AMBER}>{SPINNER[i]}</span>
 }
 
+function stackLabel(pr: PR) {
+	if (pr.stackedOn !== null) return <span fg={PURPLE}>  └ on #{pr.stackedOn} ({pr.stackDepth})</span>
+	if (pr.base !== 'master' && pr.base !== 'main') return <span fg={GRAY}>  base {pr.base}</span>
+	return null
+}
+
 const Card = memo(function Card({pr, width, tab, busy, selected, pressed, onAction, onSelect}: {pr: PR; width: number; tab: Tab; busy?: string; selected: boolean; pressed?: Action; onAction: (pr: PR, a: Action) => void; onSelect: (pr: PR) => void}) {
 	const color = cardColor(pr)
 	const {glyph, text} = ciLabel(pr)
@@ -115,6 +121,7 @@ const Card = memo(function Card({pr, width, tab, busy, selected, pressed, onActi
 				<span fg={GRAY}>  #{pr.number}</span>
 				{pr.isDraft ? <span fg={GRAY}> draft</span> : null}
 				{tab === 'review' ? <span fg={PURPLE}>  {pr.author}</span> : null}
+				{stackLabel(pr)}
 			</text>
 			<text {...LINE}>
 				<span fg={color}>{queueLabel(pr) ?? text}</span>
@@ -146,6 +153,7 @@ const CompactCard = memo(function CompactCard({pr, tab, selected, onSelect}: {pr
 		pr.mergeable === 'CONFLICTING' ? '⚡' : '',
 		pr.inMergeQueue ? 'Q' : pr.autoMerge ? 'A' : '',
 		pr.isDraft ? 'D' : '',
+		pr.stackedOn !== null ? `⤷${pr.stackedOn}` : '',
 	].filter(Boolean).join(' ')
 	const pending = pr.pendingTeams.length + pr.pendingUsers.length
 	return (

@@ -31,6 +31,10 @@ export interface PR {
 	inMergeQueue: boolean
 	queue: {position: number; state: string; eta: number | null} | null
 	autoMerge: boolean
+	base: string
+	head: string
+	stackedOn: number | null
+	stackDepth: number
 }
 
 let token: string | undefined
@@ -143,7 +147,7 @@ const QUERY = `query($q:String!,$after:String){
   search(query:$q,type:ISSUE,first:100,after:$after){
     pageInfo{hasNextPage endCursor}
     nodes{ ... on PullRequest {
-      number title url isDraft mergeable updatedAt body additions deletions
+      number title url isDraft mergeable updatedAt body additions deletions baseRefName headRefName
       isInMergeQueue autoMergeRequest{enabledAt}
       mergeQueueEntry{position state estimatedTimeToMerge}
       author{login}
@@ -161,6 +165,8 @@ type Node = {
 	title: string
 	url: string
 	isDraft: boolean
+	baseRefName: string
+	headRefName: string
 	mergeable: PR['mergeable']
 	isInMergeQueue: boolean
 	mergeQueueEntry: {position: number; state: string; estimatedTimeToMerge: number | null} | null
@@ -210,6 +216,10 @@ async function search(q: string, me: string): Promise<PR[]> {
 				inMergeQueue: n.isInMergeQueue,
 				queue: n.mergeQueueEntry ? {position: n.mergeQueueEntry.position, state: n.mergeQueueEntry.state, eta: n.mergeQueueEntry.estimatedTimeToMerge} : null,
 				autoMerge: n.autoMergeRequest !== null,
+				base: n.baseRefName,
+				head: n.headRefName,
+				stackedOn: null,
+				stackDepth: 0,
 			})
 		}
 		if (!data.search.pageInfo.hasNextPage) break
@@ -251,7 +261,39 @@ const base = (repos: string[]) => ['is:pr', 'is:open', 'archived:false', ...repo
 
 export async function fetchPRs(repos: string[]): Promise<PR[]> {
 	const me = await getLogin()
-	return search([...base(repos), 'author:@me'].join(' '), me)
+	return linkStacks(await search([...base(repos), 'author:@me'].join(' '), me))
+}
+
+export function linkStacks(prs: PR[]): PR[] {
+	const byHead = new Map(prs.map(pr => [`${pr.repo}#${pr.head}`, pr]))
+	const depth = (pr: PR, seen = new Set<PR>()): number => {
+		const below = byHead.get(`${pr.repo}#${pr.base}`)
+		if (!below || seen.has(pr)) return 0
+		seen.add(pr)
+		return depth(below, seen) + 1
+	}
+	for (const pr of prs) {
+		pr.stackedOn = byHead.get(`${pr.repo}#${pr.base}`)?.number ?? null
+		pr.stackDepth = depth(pr)
+	}
+	const placed = new Set<PR>()
+	const ordered: PR[] = []
+	const chainFrom = (pr: PR) => {
+		let cur: PR | undefined = pr
+		while (cur && !placed.has(cur)) {
+			placed.add(cur)
+			ordered.push(cur)
+			cur = prs.find(p => p.repo === cur!.repo && p.base === cur!.head)
+		}
+	}
+	for (const pr of prs) {
+		if (placed.has(pr)) continue
+		let bottom = pr
+		const seen = new Set<PR>()
+		for (let below = byHead.get(`${bottom.repo}#${bottom.base}`); below && !seen.has(below); below = byHead.get(`${bottom.repo}#${bottom.base}`)) { seen.add(below); bottom = below }
+		chainFrom(bottom)
+	}
+	return ordered
 }
 
 const MAX_REAL_TEAM_SIZE = 50
