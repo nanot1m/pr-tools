@@ -129,7 +129,7 @@ const QUERY = `query($q:String!,$after:String){
   search(query:$q,type:ISSUE,first:100,after:$after){
     pageInfo{hasNextPage endCursor}
     nodes{ ... on PullRequest {
-      number title url isDraft mergeable updatedAt body additions deletions baseRefName headRefName
+      number title url isDraft mergeable updatedAt body additions deletions baseRefName headRefName reviewDecision
       isInMergeQueue autoMergeRequest{enabledAt}
       mergeQueueEntry{position state estimatedTimeToMerge}
       author{login}
@@ -149,6 +149,7 @@ type Node = {
 	isDraft: boolean
 	baseRefName: string
 	headRefName: string
+	reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null
 	mergeable: PR['mergeable']
 	isInMergeQueue: boolean
 	mergeQueueEntry: {position: number; state: string; estimatedTimeToMerge: number | null} | null
@@ -188,7 +189,7 @@ async function search(q: string, me: string): Promise<PR[]> {
 				approvals: n.latestReviews.nodes.filter(r => r.state === 'APPROVED').map(r => r.author.login),
 				changesRequested: n.latestReviews.nodes.filter(r => r.state === 'CHANGES_REQUESTED').map(r => r.author.login),
 				pendingTeams: n.reviewRequests.nodes.flatMap(r => (r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
-				blockingTeams: n.reviewRequests.nodes.flatMap(r => (r.asCodeOwner && r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
+				blockingTeams: n.reviewDecision === 'APPROVED' ? [] : n.reviewRequests.nodes.flatMap(r => (r.asCodeOwner && r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
 				pendingUsers: n.reviewRequests.nodes.flatMap(r => (r.requestedReviewer?.__typename === 'User' ? [r.requestedReviewer.login!] : [])),
 				unresolved: n.reviewThreads.nodes.filter(t => !t.isResolved).map(t => ({path: t.path, by: t.comments.nodes[0]?.author.login ?? '?', body: t.comments.nodes[0]?.body ?? ''})),
 				failedChecks: [],
