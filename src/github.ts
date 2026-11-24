@@ -25,6 +25,7 @@ export interface PR {
 	files: string[]
 	filesTruncated: boolean
 	pendingUsers: string[]
+	requestedByTeamPick: boolean
 	unresolved: Thread[]
 	failedChecks: {name: string; url: string}[]
 	failedRuns: string[]
@@ -196,6 +197,7 @@ async function search(q: string, me: string): Promise<PR[]> {
 				files: n.files.nodes.map(f => f.path),
 				filesTruncated: n.files.pageInfo.hasNextPage,
 				pendingUsers: n.reviewRequests.nodes.flatMap(r => (r.requestedReviewer?.__typename === 'User' ? [r.requestedReviewer.login!] : [])),
+				requestedByTeamPick: false,
 				unresolved: n.reviewThreads.nodes.filter(t => !t.isResolved).map(t => ({path: t.path, by: t.comments.nodes[0]?.author.login ?? '?', body: t.comments.nodes[0]?.body ?? ''})),
 				failedChecks: [],
 				failedRuns: [],
@@ -298,6 +300,7 @@ export async function fetchForReview(repos: string[]): Promise<PR[]> {
 	])
 	const seen = new Set<string>()
 	const results = [...requested, ...reviewed].filter(pr => !seen.has(pr.url) && seen.add(pr.url))
+	await markTeamPickRequests(results.filter(pr => pr.pendingUsers.includes(me) && !pr.blockingTeams.some(t => myTeams.has(t))), me)
 	return results
 		.filter(pr => pr.author !== me && pr.myReview !== 'APPROVED' && !pr.isDraft)
 		.filter(pr => needsMyReview(pr, me, myTeams))
@@ -305,7 +308,7 @@ export async function fetchForReview(repos: string[]): Promise<PR[]> {
 }
 
 export function needsMyReview(pr: PR, me: string, myTeams: Set<string>): boolean {
-	if (pr.pendingUsers.includes(me) || pr.myReview !== null) return true
+	if ((pr.pendingUsers.includes(me) && !pr.requestedByTeamPick) || pr.myReview !== null) return true
 	return pr.blockingTeams.some(t => myTeams.has(t))
 }
 
@@ -412,4 +415,25 @@ function getTeamMembers(org: string, slug: string): Promise<string[]> {
 		memberCache.set(key, p)
 	}
 	return p
+}
+
+type RequestEvent = {createdAt: string; requestedReviewer: {__typename: string; login?: string} | null}
+const TEAM_PICK_WINDOW_MS = 3000
+
+// Team review assignment requests a member within a second of touching the team request itself. Such a
+// request is on the team's behalf, so once the team is satisfied through CODEOWNERS it no longer needs me.
+async function markTeamPickRequests(prs: PR[], me: string): Promise<void> {
+	const byRepo = Map.groupBy(prs, p => p.repo)
+	await Promise.all([...byRepo].map(async ([repo, list]) => {
+		const [owner, name] = repo.split('/')
+		const events = 'timelineItems(last:100,itemTypes:[REVIEW_REQUESTED_EVENT,REVIEW_REQUEST_REMOVED_EVENT]){nodes{... on ReviewRequestedEvent{createdAt requestedReviewer{__typename ... on User{login}}} ... on ReviewRequestRemovedEvent{createdAt requestedReviewer{__typename ... on User{login}}}}}'
+		const fields = list.map(p => `p${p.number}:pullRequest(number:${p.number}){${events}}`).join(' ')
+		const data = await graphql<{repository: Record<string, {timelineItems: {nodes: RequestEvent[]}} | null>}>(`query{repository(owner:"${owner}",name:"${name}"){${fields}}}`, {}).catch(() => null)
+		for (const pr of list) {
+			const nodes = data?.repository[`p${pr.number}`]?.timelineItems.nodes ?? []
+			const teamTimes = nodes.filter(e => e.requestedReviewer?.__typename === 'Team').map(e => Date.parse(e.createdAt))
+			const mine = nodes.filter(e => e.requestedReviewer?.__typename === 'User' && e.requestedReviewer.login === me).map(e => Date.parse(e.createdAt)).pop()
+			pr.requestedByTeamPick = mine !== undefined && teamTimes.some(t => Math.abs(t - mine) <= TEAM_PICK_WINDOW_MS)
+		}
+	}))
 }

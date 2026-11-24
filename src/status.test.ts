@@ -5,7 +5,7 @@ import {readiness} from './status'
 const pr = (over: Partial<PR>): PR => ({
 	repo: 'o/r', number: 1, title: '', url: '', isDraft: false, mergeable: 'MERGEABLE', updatedAt: '', ci: 'SUCCESS',
 	additions: 0, deletions: 0, body: '', approvals: ['a'], changesRequested: [], blockingTeams: [], files: [], filesTruncated: false,
-	pendingUsers: [], unresolved: [], failedChecks: [], failedRuns: [], author: 'me', myReview: null, inMergeQueue: false, queue: null,
+	pendingUsers: [], requestedByTeamPick: false, unresolved: [], failedChecks: [], failedRuns: [], author: 'me', myReview: null, inMergeQueue: false, queue: null,
 	autoMerge: false, base: 'master', head: 'h', stackedOn: null, stackDepth: 0, stackSize: 1, ...over,
 })
 
