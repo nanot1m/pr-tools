@@ -40,9 +40,9 @@ if (json) {
 	const prs = await fetchPRs(repos)
 	let pr = target ? prs.find(p => p.number === target) : undefined
 	if (!pr && cmd === 'nudge' && !target) {
-		const waiting = prs.filter(p => p.pendingTeams.length + p.pendingUsers.length > 0)
+		const waiting = prs.filter(p => p.blockingTeams.length > 0)
 		if (waiting.length === 0) { console.log('Nothing is waiting on a reviewer.'); process.exit(0) }
-		for (const p of waiting) console.log(`  ${p.number}  ${p.title.slice(0, 70)}  (${[...p.pendingTeams, ...p.pendingUsers].join(', ')})`)
+		for (const p of waiting) console.log(`  ${p.number}  ${p.title.slice(0, 70)}  (${p.blockingTeams.join(', ')})`)
 		process.stdout.write('Copy a Slack review request for which PR? ')
 		const line = (await new Promise<string>(r => process.stdin.once('data', d => r(String(d))))).trim()
 		pr = prs.find(p => p.number === Number(line))

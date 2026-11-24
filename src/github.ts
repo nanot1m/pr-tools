@@ -1,4 +1,5 @@
 import {$} from 'bun'
+import {ownersOf, parseCodeowners} from './codeowners'
 
 export interface Thread {
 	path: string
@@ -20,8 +21,9 @@ export interface PR {
 	body: string
 	approvals: string[]
 	changesRequested: string[]
-	pendingTeams: string[]
 	blockingTeams: string[]
+	files: string[]
+	filesTruncated: boolean
 	pendingUsers: string[]
 	unresolved: Thread[]
 	failedChecks: {name: string; url: string}[]
@@ -35,6 +37,7 @@ export interface PR {
 	head: string
 	stackedOn: number | null
 	stackDepth: number
+	stackSize: number
 }
 
 let token: string | undefined
@@ -129,7 +132,7 @@ const QUERY = `query($q:String!,$after:String){
   search(query:$q,type:ISSUE,first:100,after:$after){
     pageInfo{hasNextPage endCursor}
     nodes{ ... on PullRequest {
-      number title url isDraft mergeable updatedAt body additions deletions baseRefName headRefName reviewDecision
+      number title url isDraft mergeable updatedAt body additions deletions baseRefName headRefName
       isInMergeQueue autoMergeRequest{enabledAt}
       mergeQueueEntry{position state estimatedTimeToMerge}
       author{login}
@@ -138,6 +141,7 @@ const QUERY = `query($q:String!,$after:String){
       reviewRequests(first:50){nodes{asCodeOwner requestedReviewer{__typename ... on Team{slug} ... on User{login}}}}
       latestReviews(first:30){nodes{author{login} state}}
       reviewThreads(first:100){nodes{isResolved path comments(first:1){nodes{author{login} body}}}}
+      files(first:100){pageInfo{hasNextPage} nodes{path}}
     }}
   }
 }`
@@ -149,7 +153,6 @@ type Node = {
 	isDraft: boolean
 	baseRefName: string
 	headRefName: string
-	reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null
 	mergeable: PR['mergeable']
 	isInMergeQueue: boolean
 	mergeQueueEntry: {position: number; state: string; estimatedTimeToMerge: number | null} | null
@@ -164,6 +167,7 @@ type Node = {
 	reviewRequests: {nodes: {asCodeOwner: boolean; requestedReviewer: {__typename: string; slug?: string; login?: string} | null}[]}
 	latestReviews: {nodes: {author: {login: string}; state: string}[]}
 	reviewThreads: {nodes: {isResolved: boolean; path: string; comments: {nodes: {author: {login: string}; body: string}[]}}[]}
+	files: {pageInfo: {hasNextPage: boolean}; nodes: {path: string}[]}
 }
 
 async function search(q: string, me: string): Promise<PR[]> {
@@ -188,8 +192,9 @@ async function search(q: string, me: string): Promise<PR[]> {
 				ci: rollup?.state ?? 'NONE',
 				approvals: n.latestReviews.nodes.filter(r => r.state === 'APPROVED').map(r => r.author.login),
 				changesRequested: n.latestReviews.nodes.filter(r => r.state === 'CHANGES_REQUESTED').map(r => r.author.login),
-				pendingTeams: n.reviewRequests.nodes.flatMap(r => (r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
-				blockingTeams: n.reviewDecision === 'APPROVED' ? [] : n.reviewRequests.nodes.flatMap(r => (r.asCodeOwner && r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
+				blockingTeams: n.reviewRequests.nodes.flatMap(r => (r.asCodeOwner && r.requestedReviewer?.__typename === 'Team' ? [r.requestedReviewer.slug!] : [])),
+				files: n.files.nodes.map(f => f.path),
+				filesTruncated: n.files.pageInfo.hasNextPage,
 				pendingUsers: n.reviewRequests.nodes.flatMap(r => (r.requestedReviewer?.__typename === 'User' ? [r.requestedReviewer.login!] : [])),
 				unresolved: n.reviewThreads.nodes.filter(t => !t.isResolved).map(t => ({path: t.path, by: t.comments.nodes[0]?.author.login ?? '?', body: t.comments.nodes[0]?.body ?? ''})),
 				failedChecks: [],
@@ -203,12 +208,13 @@ async function search(q: string, me: string): Promise<PR[]> {
 				head: n.headRefName,
 				stackedOn: null,
 				stackDepth: 0,
+				stackSize: 1,
 			})
 		}
 		if (!data.search.pageInfo.hasNextPage) break
 		after = data.search.pageInfo.endCursor
 	}
-	await loadFailedRuns(out)
+	await Promise.all([loadFailedRuns(out), loadCodeowners(out)])
 	return out
 }
 
@@ -262,12 +268,15 @@ export function linkStacks(prs: PR[]): PR[] {
 	const placed = new Set<PR>()
 	const ordered: PR[] = []
 	const chainFrom = (pr: PR) => {
+		const chain: PR[] = []
 		let cur: PR | undefined = pr
 		while (cur && !placed.has(cur)) {
 			placed.add(cur)
-			ordered.push(cur)
+			chain.push(cur)
 			cur = prs.find(p => p.repo === cur!.repo && p.base === cur!.head)
 		}
+		for (const p of chain) p.stackSize = chain.length
+		ordered.push(...chain)
 	}
 	for (const pr of prs) {
 		if (placed.has(pr)) continue
@@ -346,4 +355,61 @@ export async function rerunFailed(pr: PR): Promise<{message: string; accepted: n
 	}
 	const prefix = accepted === 0 ? '✗ ' : ''
 	return {message: `${prefix}Rerunning failed jobs of #${pr.number}: ${results.join(', ')}`, accepted, refused}
+}
+
+const CODEOWNERS_PATHS = ['CODEOWNERS', '.github/CODEOWNERS', 'docs/CODEOWNERS']
+
+// GitHub requires, per changed file, an approval from one of that file's owners. Review requests cannot
+// tell us this: team review assignment swaps the team request for a member, who then shows asCodeOwner:false.
+async function loadCodeowners(prs: PR[]): Promise<void> {
+	const byRepo = Map.groupBy(prs, p => p.repo)
+	await Promise.all([...byRepo].map(async ([repo, list]) => {
+		const [owner, name] = repo.split('/')
+		const bases = [...new Set(list.map(p => p.base))]
+		const fields = bases.map((b, i) => `b${i}:repository(owner:"${owner}",name:"${name}"){${CODEOWNERS_PATHS.map((f, j) => `f${j}:object(expression:${JSON.stringify(`${b}:${f}`)}){... on Blob{text}}`).join(' ')}}`).join(' ')
+		const data = await graphql<Record<string, Record<string, {text: string} | null>>>(`query{${fields}}`, {}).catch(() => null)
+		if (!data) return
+		for (const pr of list) {
+			const blobs = data[`b${bases.indexOf(pr.base)}`]
+			const text = blobs && Object.values(blobs).find(b => b?.text)?.text
+			if (!text) continue
+			if (pr.filesTruncated) {
+				const r = await $`gh api repos/${repo}/pulls/${pr.number}/files --paginate --jq .[].filename`.quiet().nothrow()
+				if (r.exitCode === 0) pr.files = r.stdout.toString().trim().split('\n').filter(Boolean)
+			}
+			pr.blockingTeams = await blockingOwnerTeams(owner, parseCodeowners(text), pr)
+		}
+	}))
+}
+
+async function blockingOwnerTeams(org: string, rules: ReturnType<typeof parseCodeowners>, pr: PR): Promise<string[]> {
+	const approvers = new Set(pr.approvals)
+	const blocking = new Set<string>()
+	for (const file of pr.files) {
+		const owners = ownersOf(rules, file)
+		if (owners.users.some(u => approvers.has(u))) continue
+		const memberLists = await Promise.all(owners.teams.map(t => getTeamMembers(org, t)))
+		if (memberLists.some(members => members.some(m => approvers.has(m)))) continue
+		for (const t of owners.teams) blocking.add(t)
+	}
+	return [...blocking]
+}
+
+const memberCache = new Map<string, Promise<string[]>>()
+function getTeamMembers(org: string, slug: string): Promise<string[]> {
+	const key = `members:${org}/${slug}`
+	let p = memberCache.get(key)
+	if (!p) {
+		p = (async () => {
+			const hit = (await readDiskCache())[key]
+			if (hit && Date.now() - hit.at < DISK_CACHE_TTL) return hit.members
+			const r = await $`gh api orgs/${org}/teams/${slug}/members --paginate --jq .[].login`.quiet().nothrow()
+			if (r.exitCode !== 0) return []
+			const members = r.stdout.toString().trim().split('\n').filter(Boolean)
+			await writeDiskCache(key, members)
+			return members
+		})()
+		memberCache.set(key, p)
+	}
+	return p
 }
