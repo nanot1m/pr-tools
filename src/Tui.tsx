@@ -5,11 +5,12 @@ import {useAnimationTick, useKeyboard, useRenderer, useTerminalDimensions} from 
 import {approve, failureReport, fetchForReview, fetchPRs, merge, openInBrowser, RateLimitError, rerunFailed, type PR} from './github'
 import {batchNudgeMessages, copy, nudgeMessage} from './nudge'
 import {runClaudeReview, type ReviewRun} from './review'
+import {readiness, type Readiness, type State} from './status'
 
 const GAP = 1
 const MIN_CARD = 64
 const MAX_CARD = 110
-const CARD_H = 7
+const CARD_H = 6
 const COMPACT_W = 12
 const COMPACT_H = 6
 const CHROME_H = 1 + 3 + 3
@@ -37,14 +38,8 @@ function ago(iso: string): string {
 	return `${Math.floor(diff / 86400)}d ago`
 }
 
-function cardColor(pr: PR): string {
-	if (pr.queue?.state === 'UNMERGEABLE') return DANGER
-	if (pr.inMergeQueue) return QUEUE
-	if (pr.unresolved.length > 0 || pr.mergeable === 'CONFLICTING' || pr.ci === 'FAILURE' || pr.ci === 'ERROR') return DANGER
-	if (pr.ci === 'PENDING' || pr.ci === 'EXPECTED') return AMBER
-	if (pr.ci === 'SUCCESS') return SUCCESS
-	return GRAY
-}
+const STATE_COLOR: Record<State, string> = {'needs-me': DANGER, waiting: AMBER, ready: SUCCESS, queued: QUEUE, draft: GRAY}
+const stateColor = (r: Readiness) => (r.state === 'needs-me' && r.reasons.includes('unmergeable in queue') ? DANGER : STATE_COLOR[r.state])
 
 function queueLabel(pr: PR): string | null {
 	if (!pr.queue) return pr.inMergeQueue ? 'in merge queue' : null
@@ -62,12 +57,13 @@ function ciLabel(pr: PR): {glyph: string; text: string} {
 	}
 }
 
-function buttonsFor(pr: PR, tab: Tab): Button[] {
+function buttonsFor(pr: PR, tab: Tab, r: Readiness): Button[] {
 	if (tab === 'mine') {
-		const b: Button[] = [{label: ' nudge ', action: 'nudge', fg: 'cyan'}]
+		const b: Button[] = []
+		if (pr.blockingTeams.length > 0) b.push({label: ' nudge ', action: 'nudge', fg: 'cyan'})
 		if (pr.failedRuns.length > 0) b.push({label: ' rerun CI ', action: 'rerun', fg: 'red'})
-		if (pr.ci === 'FAILURE' || pr.ci === 'ERROR' || pr.unresolved.length > 0 || pr.mergeable === 'CONFLICTING') b.push({label: ' copy fail ', action: 'copyfail', fg: 'red'})
-		if (!pr.isDraft && !pr.inMergeQueue && !pr.autoMerge && pr.mergeable !== 'CONFLICTING') b.push({label: ' merge ', action: 'merge', fg: 'green'})
+		if (r.state === 'needs-me') b.push({label: ' copy fail ', action: 'copyfail', fg: 'red'})
+		if (r.state === 'ready' && !pr.autoMerge) b.push({label: ' merge ', action: 'merge', fg: 'green'})
 		b.push({label: ' open ', action: 'open', fg: 'cyan'})
 		b.push({label: ' claude ', action: 'review', fg: 'purple'})
 		return b
@@ -104,15 +100,15 @@ function Spinner() {
 }
 
 function stackLabel(pr: PR) {
-	if (pr.stackedOn !== null) return <span fg={PURPLE}>  └ on #{pr.stackedOn} ({pr.stackDepth})</span>
+	if (pr.stackSize > 1) return <span fg={PURPLE}>  {pr.stackedOn !== null ? `└ #${pr.stackedOn}` : '┌ stack'} · {pr.stackDepth + 1}/{pr.stackSize}</span>
 	if (pr.base !== 'master' && pr.base !== 'main') return <span fg={GRAY}>  base {pr.base}</span>
 	return null
 }
 
-const Card = memo(function Card({pr, width, tab, busy, selected, pressed, onAction, onSelect}: {pr: PR; width: number; tab: Tab; busy?: string; selected: boolean; pressed?: Action; onAction: (pr: PR, a: Action) => void; onSelect: (pr: PR) => void}) {
-	const color = cardColor(pr)
+const Card = memo(function Card({pr, ready, width, tab, busy, selected, pressed, onAction, onSelect}: {pr: PR; ready: Readiness; width: number; tab: Tab; busy?: string; selected: boolean; pressed?: Action; onAction: (pr: PR, a: Action) => void; onSelect: (pr: PR) => void}) {
+	const color = stateColor(ready)
 	const {glyph, text} = ciLabel(pr)
-	const buttons = buttonsFor(pr, tab)
+	const buttons = buttonsFor(pr, tab, ready)
 	return (
 		<box flexDirection="column" border borderStyle={selected ? "double" : "rounded"} borderColor={color} width={width} height={CARD_H} paddingLeft={1} paddingRight={1} onMouseDown={() => onSelect(pr)}>
 			<text {...LINE}>
@@ -125,15 +121,11 @@ const Card = memo(function Card({pr, width, tab, busy, selected, pressed, onActi
 			</text>
 			<text {...LINE}>
 				<span fg={color}>{queueLabel(pr) ?? text}</span>
-				{pr.mergeable === 'CONFLICTING' ? <span fg={DANGER}> · conflicts</span> : null}
 				{!queueLabel(pr) && pr.autoMerge ? <span fg={SUCCESS}> · auto-merge</span> : null}
-				{pr.unresolved.length > 0 ? <span fg={DANGER}> · ✎ {pr.unresolved.length} unresolved</span> : null}
-				{pr.changesRequested.length > 0 ? <span fg={DANGER}> · changes requested</span> : null}
 				<span fg={GRAY}> · {ago(pr.updatedAt)}</span>
-				{pr.approvals.length > 0 ? <span fg={SUCCESS}> · ✓ {pr.approvals.join(', ')}</span> : <span fg={GRAY}> · no approvals</span>}
+				{pr.approvals.length > 0 ? <span fg={SUCCESS}> · ✓ {selected ? pr.approvals.join(', ') : `${pr.approvals.length} approval${pr.approvals.length === 1 ? '' : 's'}`}</span> : <span fg={GRAY}> · no approvals</span>}
 			</text>
-			<text {...LINE}><span fg={AMBER}>teams </span>{pr.pendingTeams.length ? pr.pendingTeams.map(t => t.replace(/^.*\//, '')).join('  ') : <span fg={GRAY}>none</span>}</text>
-			<text {...LINE}><span fg={AMBER}>users </span>{pr.pendingUsers.length ? pr.pendingUsers.join('  ') : <span fg={GRAY}>none</span>}</text>
+			<text {...LINE}><span fg={color}>{ready.reasons.join(' · ')}</span></text>
 			<box flexDirection="row">
 				{buttons.map((b, i) => (
 					<box key={b.action} marginLeft={i > 0 ? 1 : 0}>
@@ -146,8 +138,8 @@ const Card = memo(function Card({pr, width, tab, busy, selected, pressed, onActi
 	)
 })
 
-const CompactCard = memo(function CompactCard({pr, tab, selected, onSelect}: {pr: PR; tab: Tab; selected: boolean; onSelect: (pr: PR) => void}) {
-	const color = cardColor(pr)
+const CompactCard = memo(function CompactCard({pr, ready, tab, selected, onSelect}: {pr: PR; ready: Readiness; tab: Tab; selected: boolean; onSelect: (pr: PR) => void}) {
+	const color = stateColor(ready)
 	const marks = [
 		pr.unresolved.length > 0 ? `✎${pr.unresolved.length}` : '',
 		pr.mergeable === 'CONFLICTING' ? '⚡' : '',
@@ -155,7 +147,7 @@ const CompactCard = memo(function CompactCard({pr, tab, selected, onSelect}: {pr
 		pr.isDraft ? 'D' : '',
 		pr.stackedOn !== null ? `⤷${pr.stackedOn}` : '',
 	].filter(Boolean).join(' ')
-	const pending = pr.pendingTeams.length + pr.pendingUsers.length
+	const pending = pr.blockingTeams.length
 	return (
 		<box flexDirection="column" border borderStyle={selected ? 'double' : 'rounded'} borderColor={color} width={COMPACT_W} height={COMPACT_H} paddingLeft={1} onMouseDown={() => onSelect(pr)}>
 			<text {...LINE}><span fg={color}>{ciLabel(pr).glyph} </span><span attributes={TextAttributes.BOLD}><a href={pr.url}>#{pr.number}</a></span></text>
@@ -343,6 +335,7 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 	}, [repos, refresh, press, repoDirs])
 
 	const list = data[tab] ?? []
+	const ready = useMemo(() => new Map(list.map(p => [p, readiness(p, list)])), [list])
 	const layout = useMemo(() => {
 		if (compact) {
 			const n = Math.max(1, Math.floor((cols + GAP) / (COMPACT_W + GAP)))
@@ -377,9 +370,10 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 		const i = nudgePart.current % parts.length
 		nudgePart.current = i + 1
 		const teams = (parts[i].match(/^:busts_in_silhouette:/gm) ?? []).length
-		const which = parts.length > 1 ? `part ${i + 1}/${parts.length} (${teams} teams, ${parts[i].length} chars)` : `${teams} teams, ${parts[i].length} chars`
-		const next = parts.length > 1 ? (i + 1 < parts.length ? ' · press N again for the next part' : ' · that was the last part') : ''
-		setToast((await copy(parts[i])) ? `✓ Copied batch nudge ${which}${next}` : '✗ pbcopy failed')
+		const targets = [...parts[i].matchAll(/^:busts_in_silhouette: @(\S+) · (?:\d+–\d+ of )?(\d+)/gm)].map(m => `${m[1]} (${m[2]})`).join(', ')
+		const which = parts.length > 1 ? `part ${i + 1}/${parts.length}: ${targets}` : targets
+		const next = parts.length > 1 ? (i + 1 < parts.length ? ' · N again for the next part' : ' · last part') : ''
+		setToast((await copy(parts[i])) ? `✓ Copied nudge for ${which}${next}` : '✗ pbcopy failed')
 	}, [list])
 
 	const copyFailAll = useCallback(async () => {
@@ -435,12 +429,18 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 		if (key.name === 'end') { select(last); return }
 		const map: Record<string, Action | undefined> = {n: 'nudge', c: 'rerun', a: 'approve', o: 'open', return: 'open', m: 'merge', f: 'copyfail', i: 'review'}
 		const action = map[key.name]
-		if (selPr && action && buttonsFor(selPr, tab).some(b => b.action === action)) act(selPr, action)
+		if (selPr && action && buttonsFor(selPr, tab, ready.get(selPr)!).some(b => b.action === action)) act(selPr, action)
 	})
 
-	const red = list.filter(p => p.ci === 'FAILURE' || p.ci === 'ERROR').length
-	const unresolved = list.filter(p => p.unresolved.length > 0).length
-	const waiting = list.filter(p => p.pendingTeams.length + p.pendingUsers.length > 0).length
+	const count = (f: (r: Readiness) => boolean) => list.filter(p => f(ready.get(p)!)).length
+	const summary: [number, string, string][] = [
+		[count(r => r.state === 'ready'), 'ready', SUCCESS],
+		[count(r => r.state === 'waiting' && r.reasons.some(x => x.startsWith('waiting on'))), 'on owners', AMBER],
+		[count(r => r.state === 'waiting' && r.reasons.some(x => x.startsWith('blocked by'))), 'downstack', AMBER],
+		[count(r => r.reasons.includes('CI running')), 'CI running', AMBER],
+		[count(r => r.state === 'needs-me'), 'need me', DANGER],
+		[count(r => r.state === 'queued'), 'queued', QUEUE],
+	]
 	const hint = view.startsWith('claude:') ? '↑↓ PgUp/PgDn scroll · o open PR · x close tab · Esc back' : tab === 'mine' ? 'n nudge · c rerun CI · f copy fail · m merge · o open · i claude review' : 'a approve · o open · i claude review'
 	const tabLabel = (t: Tab) => {
 		const name = t === 'mine' ? 'Mine' : 'To review'
@@ -461,14 +461,11 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 			</box>
 			<box border borderStyle="rounded" borderColor={ACCENT} paddingLeft={1} paddingRight={1} height={3}>
 				<text {...LINE}>
-					<span attributes={TextAttributes.BOLD}>{tab === 'mine' ? 'My open pull requests' : 'Awaiting my review'}</span>
-					<span>  </span>{loading || data[tab] === null ? <Spinner /> : <span> </span>}
-					<span attributes={TextAttributes.BOLD}>  {list.length} open</span>
-					<span fg={DANGER}>   ✗ {red} red CI</span>
-					<span fg={DANGER}>   ✎ {unresolved} unresolved</span>
-					<span fg={AMBER}>   ◌ {waiting} awaiting review</span>
-					<span fg={GRAY}>   {repos.join(' ')}{updatedAt ? ` · ${updatedAt.toTimeString().slice(0, 5)}` : ''}</span>
-					{pageCount > 1 ? <span fg={GRAY}>   page {current + 1}/{pageCount}</span> : null}
+					{loading || data[tab] === null ? <Spinner /> : <span> </span>}
+					<span attributes={TextAttributes.BOLD}> {list.length} {tab === 'mine' ? 'open' : 'to review'}</span>
+					{summary.filter(([n]) => n > 0).map(([n, label, fg]) => <span key={label} fg={fg}> · {n} {label}</span>)}
+					{pageCount > 1 ? <span fg={GRAY}> · page {current + 1}/{pageCount}</span> : null}
+					<span fg={GRAY}> · {repos.join(' ')}{updatedAt ? ` · ${updatedAt.toTimeString().slice(0, 5)}` : ''}</span>
 				</text>
 			</box>
 			{retryAt ? <text fg={AMBER} {...LINE}>GitHub rate limit hit · retrying at {new Date(retryAt).toTimeString().slice(0, 8)}</text> : error ? <text fg={DANGER} {...LINE}>{error}</text> : null}
@@ -479,8 +476,8 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 						{row.map((pr, ci) => (
 							<box key={pr.url} marginLeft={ci > 0 ? GAP : 0}>
 								{compact
-									? <CompactCard pr={pr} tab={tab} selected={pr === selPr} onSelect={selectPr} />
-									: <Card pr={pr} width={layout.w} tab={tab} busy={busy[pr.url]} selected={pr === selPr} pressed={pressed?.startsWith(pr.url + ':') ? (pressed.slice(pr.url.length + 1) as Action) : undefined} onAction={act} onSelect={selectPr} />}
+									? <CompactCard pr={pr} ready={ready.get(pr)!} tab={tab} selected={pr === selPr} onSelect={selectPr} />
+									: <Card pr={pr} ready={ready.get(pr)!} width={layout.w} tab={tab} busy={busy[pr.url]} selected={pr === selPr} pressed={pressed?.startsWith(pr.url + ':') ? (pressed.slice(pr.url.length + 1) as Action) : undefined} onAction={act} onSelect={selectPr} />}
 							</box>
 						))}
 					</box>
@@ -491,7 +488,7 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 				<text fg={GRAY} {...LINE}>
 					<span attributes={TextAttributes.BOLD}>↑↓←→</span> select · <span attributes={TextAttributes.BOLD}>Esc</span> clear · {hint}{tab === 'mine' ? <span> · <span attributes={TextAttributes.BOLD}>N</span> nudge all</span> : null} · <span attributes={TextAttributes.BOLD}>F</span> copy all fails · <span attributes={TextAttributes.BOLD}>PgUp/PgDn</span> page · <span attributes={TextAttributes.BOLD}>Tab</span> switch · <span attributes={TextAttributes.BOLD}>v</span> {compact ? 'full' : 'compact'} · <span attributes={TextAttributes.BOLD}>r</span> refresh · <span attributes={TextAttributes.BOLD}>q</span> quit · every {interval}s
 				</text>
-				<text {...LINE}>{compact && selPr ? <span fg={cardColor(selPr)}>#{selPr.number} {selPr.title}{busy[selPr.url] ? `  ${busy[selPr.url]}` : ''}</span> : ' '}</text>
+				<text {...LINE}>{compact && selPr ? <span fg={stateColor(ready.get(selPr)!)}>#{selPr.number} {selPr.title}{busy[selPr.url] ? `  ${busy[selPr.url]}` : ''}</span> : ' '}</text>
 			</box>
 			{toast ? (() => {
 				const bad = toast.startsWith('✗') || toast.startsWith('Merge failed')
