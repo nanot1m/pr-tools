@@ -57,6 +57,11 @@ export async function getLogin(): Promise<string> {
 }
 
 const teamCache = new Map<string, string[]>()
+async function parentTeam(org: string, slug: string): Promise<string | null> {
+	const r = await $`gh api orgs/${org}/teams/${slug} --jq ${'.parent.slug // ""'}`.quiet().nothrow()
+	return r.exitCode === 0 ? r.stdout.toString().trim() || null : null
+}
+
 export async function getTeams(org: string): Promise<string[]> {
 	const cached = teamCache.get(org)
 	if (cached) return cached
@@ -66,11 +71,18 @@ export async function getTeams(org: string): Promise<string[]> {
 		teamCache.set(org, hit.members)
 		return hit.members
 	}
-	const r = await $`gh api user/teams --paginate --jq ${`[.[]|select(.organization.login=="${org}")|.slug]`}`.quiet().nothrow()
+	// Membership in a child team counts for the parent's review requests and CODEOWNERS entries,
+	// but user/teams lists only direct memberships.
+	const r = await $`gh api user/teams --paginate --jq ${`[.[]|select(.organization.login=="${org}")|[.slug,.parent.slug]]`}`.quiet().nothrow()
 	let slugs: string[] = []
 	if (r.exitCode === 0) {
+		const pairs: [string, string | null][] = []
 		for (const line of r.stdout.toString().trim().split('\n')) {
-			try { slugs = slugs.concat(JSON.parse(line) as string[]) } catch { /* ignore */ }
+			try { pairs.push(...(JSON.parse(line) as [string, string | null][])) } catch { /* ignore */ }
+		}
+		slugs = [...new Set(pairs.flatMap(([slug, parent]) => (parent ? [slug, parent] : [slug])))]
+		for (const slug of slugs) {
+			for (let parent = await parentTeam(org, slug); parent && !slugs.includes(parent); parent = await parentTeam(org, parent)) slugs.push(parent)
 		}
 		await writeDiskCache(`teams:${org}`, slugs)
 	}
@@ -369,12 +381,16 @@ async function loadCodeowners(prs: PR[]): Promise<void> {
 	await Promise.all([...byRepo].map(async ([repo, list]) => {
 		const [owner, name] = repo.split('/')
 		const bases = [...new Set(list.map(p => p.base))]
-		const fields = bases.map((b, i) => `b${i}:repository(owner:"${owner}",name:"${name}"){${CODEOWNERS_PATHS.map((f, j) => `f${j}:object(expression:${JSON.stringify(`${b}:${f}`)}){... on Blob{text}}`).join(' ')}}`).join(' ')
-		const data = await graphql<Record<string, Record<string, {text: string} | null>>>(`query{${fields}}`, {}).catch(() => null)
+		// Blob.text is silently cut at 512 KB (the client CODEOWNERS is bigger), so only take the oid here and
+		// read the content through the blobs API, once per distinct file.
+		const fields = bases.map((b, i) => `b${i}:repository(owner:"${owner}",name:"${name}"){${CODEOWNERS_PATHS.map((f, j) => `f${j}:object(expression:${JSON.stringify(`${b}:${f}`)}){oid}`).join(' ')}}`).join(' ')
+		const data = await graphql<Record<string, Record<string, {oid: string} | null>>>(`query{${fields}}`, {}).catch(() => null)
 		if (!data) return
 		for (const pr of list) {
 			const blobs = data[`b${bases.indexOf(pr.base)}`]
-			const text = blobs && Object.values(blobs).find(b => b?.text)?.text
+			const oid = blobs && Object.values(blobs).find(b => b?.oid)?.oid
+			if (!oid) continue
+			const text = await getBlob(repo, oid)
 			if (!text) continue
 			if (pr.filesTruncated) {
 				const r = await $`gh api repos/${repo}/pulls/${pr.number}/files --paginate --jq .[].filename`.quiet().nothrow()
@@ -383,6 +399,18 @@ async function loadCodeowners(prs: PR[]): Promise<void> {
 			pr.blockingTeams = await blockingOwnerTeams(owner, parseCodeowners(text), pr)
 		}
 	}))
+}
+
+const blobCache = new Map<string, Promise<string | null>>()
+function getBlob(repo: string, oid: string): Promise<string | null> {
+	const key = `${repo}@${oid}`
+	let p = blobCache.get(key)
+	if (!p) {
+		p = $`gh api repos/${repo}/git/blobs/${oid} -H ${'Accept: application/vnd.github.raw'}`.quiet().nothrow()
+			.then(r => (r.exitCode === 0 ? r.stdout.toString() : null))
+		blobCache.set(key, p)
+	}
+	return p
 }
 
 async function blockingOwnerTeams(org: string, rules: ReturnType<typeof parseCodeowners>, pr: PR): Promise<string[]> {
