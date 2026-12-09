@@ -14,6 +14,8 @@ const CARD_H = 6
 const COMPACT_W = 12
 const COMPACT_H = 6
 const CHROME_H = 1 + 3 + 3
+const NARROW_W = 50
+const NARROW_CHROME_H = 1 + 1 + 3
 
 type Tab = 'mine' | 'review'
 type Action = 'nudge' | 'rerun' | 'approve' | 'open' | 'merge' | 'copyfail' | 'review'
@@ -99,40 +101,57 @@ function Spinner() {
 	return <span fg={AMBER}>{SPINNER[i]}</span>
 }
 
-function stackLabel(pr: PR) {
-	if (pr.stackSize > 1) return <span fg={PURPLE}>  {pr.stackedOn !== null ? `└ #${pr.stackedOn}` : '┌ stack'} · {pr.stackDepth + 1}/{pr.stackSize}</span>
-	if (pr.base !== 'master' && pr.base !== 'main') return <span fg={GRAY}>  base {pr.base}</span>
+function stackLabel(pr: PR, narrow = false) {
+	if (pr.stackSize > 1) return narrow
+		? <span fg={PURPLE}>{pr.stackedOn !== null ? `└#${pr.stackedOn}` : '┌'} {pr.stackDepth + 1}/{pr.stackSize}</span>
+		: <span fg={PURPLE}>  {pr.stackedOn !== null ? `└ #${pr.stackedOn}` : '┌ stack'} · {pr.stackDepth + 1}/{pr.stackSize}</span>
+	if (pr.base !== 'master' && pr.base !== 'main') return <span fg={GRAY}>{narrow ? '' : '  '}base {pr.base}</span>
 	return null
 }
 
-const Card = memo(function Card({pr, ready, width, tab, busy, selected, pressed, onAction, onSelect}: {pr: PR; ready: Readiness; width: number; tab: Tab; busy?: string; selected: boolean; pressed?: Action; onAction: (pr: PR, a: Action) => void; onSelect: (pr: PR) => void}) {
+function buttonRows(buttons: Button[], width: number): number {
+	let rows = 1, used = 0
+	for (const b of buttons) {
+		const w = b.label.length + (used ? 1 : 0)
+		if (used && used + w > width) { rows++; used = b.label.length } else used += w
+	}
+	return rows
+}
+
+function cardHeight(pr: PR, tab: Tab, ready: Readiness, width: number, narrow: boolean): number {
+	return narrow ? CARD_H - 1 + buttonRows(buttonsFor(pr, tab, ready), width - 4) : CARD_H
+}
+
+const Card = memo(function Card({pr, ready, width, tab, narrow, busy, selected, pressed, onAction, onSelect}: {pr: PR; ready: Readiness; width: number; tab: Tab; narrow: boolean; busy?: string; selected: boolean; pressed?: Action; onAction: (pr: PR, a: Action) => void; onSelect: (pr: PR) => void}) {
 	const color = stateColor(ready)
 	const {glyph, text} = ciLabel(pr)
 	const buttons = buttonsFor(pr, tab, ready)
 	return (
-		<box flexDirection="column" border borderStyle={selected ? "double" : "rounded"} borderColor={color} width={width} height={CARD_H} paddingLeft={1} paddingRight={1} onMouseDown={() => onSelect(pr)}>
+		<box flexDirection="column" border borderStyle={selected ? "double" : "rounded"} borderColor={color} width={width} height={cardHeight(pr, tab, ready, width, narrow)} paddingLeft={1} paddingRight={1} onMouseDown={() => onSelect(pr)}>
 			<text {...LINE}>
 				<span fg={color}>{glyph} </span>
+				{narrow ? <span fg={GRAY}>#{pr.number} </span> : null}
 				<span attributes={TextAttributes.BOLD}><a href={pr.url}>{pr.title}</a></span>
-				<span fg={GRAY}>  #{pr.number}</span>
+				{narrow ? null : <span fg={GRAY}>  #{pr.number}</span>}
 				{pr.isDraft ? <span fg={GRAY}> draft</span> : null}
 				{tab === 'review' ? <span fg={PURPLE}>  {pr.author}</span> : null}
-				{stackLabel(pr)}
+				{narrow ? null : stackLabel(pr)}
 			</text>
 			<text {...LINE}>
-				<span fg={color}>{queueLabel(pr) ?? text}</span>
+				{narrow ? stackLabel(pr, true) : null}
+				<span fg={color}>{narrow && stackLabel(pr) ? ' · ' : ''}{queueLabel(pr) ?? text}</span>
 				{!queueLabel(pr) && pr.autoMerge ? <span fg={SUCCESS}> · auto-merge</span> : null}
-				<span fg={GRAY}> · {ago(pr.updatedAt)}</span>
-				{pr.approvals.length > 0 ? <span fg={SUCCESS}> · ✓ {selected ? pr.approvals.join(', ') : `${pr.approvals.length} approval${pr.approvals.length === 1 ? '' : 's'}`}</span> : <span fg={GRAY}> · no approvals</span>}
+				<span fg={GRAY}> · {narrow ? ago(pr.updatedAt).replace(' ago', '') : ago(pr.updatedAt)}</span>
+				{pr.approvals.length > 0 ? <span fg={SUCCESS}> · ✓{narrow ? pr.approvals.length : ` ${selected ? pr.approvals.join(', ') : `${pr.approvals.length} approval${pr.approvals.length === 1 ? '' : 's'}`}`}</span> : <span fg={GRAY}> · {narrow ? '✓0' : 'no approvals'}</span>}
 			</text>
 			<text {...LINE}><span fg={color}>{ready.reasons.join(' · ')}</span></text>
-			<box flexDirection="row">
+			<box flexDirection="row" flexWrap={narrow ? 'wrap' : 'no-wrap'}>
 				{buttons.map((b, i) => (
-					<box key={b.action} marginLeft={i > 0 ? 1 : 0}>
+					<box key={b.action} marginLeft={i > 0 && !narrow ? 1 : 0} marginRight={narrow ? 1 : 0}>
 						<Button label={b.label} color={BUTTON_BG[b.fg]} pressed={pressed === b.action} onPress={() => onAction(pr, b.action)} />
 					</box>
 				))}
-				{busy ? <text fg={busy.startsWith('✓') ? SUCCESS : busy.startsWith('✗') ? DANGER : AMBER}>  {busy}</text> : null}
+				{busy && !narrow ? <text fg={busy.startsWith('✓') ? SUCCESS : busy.startsWith('✗') ? DANGER : AMBER}>  {busy}</text> : null}
 			</box>
 		</box>
 	)
@@ -336,7 +355,9 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 
 	const list = data[tab] ?? []
 	const ready = useMemo(() => new Map(list.map(p => [p, readiness(p, list)])), [list])
+	const narrow = cols < NARROW_W
 	const layout = useMemo(() => {
+		if (narrow) return {n: 1, w: cols, perPage: 0}
 		if (compact) {
 			const n = Math.max(1, Math.floor((cols + GAP) / (COMPACT_W + GAP)))
 			const rowsFit = Math.max(1, Math.floor((rows - CHROME_H) / COMPACT_H))
@@ -347,10 +368,23 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 		const w = Math.min(MAX_CARD, Math.max(50, Math.floor((cols - GAP * (n - 1)) / n)))
 		const rowsFit = Math.max(1, Math.floor((rows - CHROME_H) / CARD_H))
 		return {n, w, perPage: n * rowsFit}
-	}, [cols, rows, compact])
-	const pageCount = Math.max(1, Math.ceil(list.length / layout.perPage))
+	}, [cols, rows, compact, narrow])
+	const pages = useMemo(() => {
+		if (!narrow) return null
+		const avail = Math.max(1, rows - NARROW_CHROME_H)
+		const out: PR[][] = [[]]
+		let used = 0
+		for (const pr of list) {
+			const h = cardHeight(pr, tab, ready.get(pr)!, cols, true)
+			if (used + h > avail && out[out.length - 1].length) { out.push([]); used = 0 }
+			out[out.length - 1].push(pr); used += h
+		}
+		return out
+	}, [narrow, rows, cols, list, tab, ready])
+	const perPage = pages ? Math.max(1, ...pages.map(p => p.length)) : layout.perPage
+	const pageCount = Math.max(1, pages ? pages.length : Math.ceil(list.length / perPage))
 	const current = Math.min(page[tab], pageCount - 1)
-	const visible = list.slice(current * layout.perPage, (current + 1) * layout.perPage)
+	const visible = pages ? pages[current] ?? [] : list.slice(current * perPage, (current + 1) * perPage)
 	const cardRows: PR[][] = []
 	for (let i = 0; i < visible.length; i += layout.n) cardRows.push(visible.slice(i, i + layout.n))
 
@@ -359,8 +393,8 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 	const switchTab = (t: Tab) => { press(`tab:${t}`); setTab(t); setView(t) }
 	const select = useCallback((i: number | null) => {
 		setSelected(s => ({...s, [tab]: i}))
-		if (i !== null) setPage(p => ({...p, [tab]: Math.floor(i / layout.perPage)}))
-	}, [tab, layout.perPage])
+		if (i !== null) setPage(p => ({...p, [tab]: pages ? Math.max(0, pages.findIndex(pg => pg.includes(list[i]))) : Math.floor(i / perPage)}))
+	}, [tab, perPage, pages, list])
 	const selectPr = useCallback((pr: PR) => { const i = list.indexOf(pr); if (i >= 0) select(i) }, [list, select])
 
 	const nudgePart = useRef(0)
@@ -421,10 +455,10 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 		if (key.name === 'escape') { select(null); return }
 		if (!list.length) return
 		const last = list.length - 1
-		if (key.name === 'pagedown' || key.name === ']') { setPage(p => ({...p, [tab]: Math.min(pageCount - 1, p[tab] + 1)})); if (sel !== null) select(Math.min(last, sel + layout.perPage)); return }
-		if (key.name === 'pageup' || key.name === '[') { setPage(p => ({...p, [tab]: Math.max(0, p[tab] - 1)})); if (sel !== null) select(Math.max(0, sel - layout.perPage)); return }
+		if (key.name === 'pagedown' || key.name === ']') { setPage(p => ({...p, [tab]: Math.min(pageCount - 1, p[tab] + 1)})); if (sel !== null) select(Math.min(last, sel + perPage)); return }
+		if (key.name === 'pageup' || key.name === '[') { setPage(p => ({...p, [tab]: Math.max(0, p[tab] - 1)})); if (sel !== null) select(Math.max(0, sel - perPage)); return }
 		const nav: Record<string, number> = {right: 1, l: 1, left: -1, h: -1, down: layout.n, j: layout.n, up: -layout.n, k: -layout.n}
-		if (key.name in nav) { select(sel === null ? current * layout.perPage : Math.max(0, Math.min(last, sel + nav[key.name]))); return }
+		if (key.name in nav) { select(sel === null ? (pages ? list.indexOf(visible[0]) : current * perPage) : Math.max(0, Math.min(last, sel + nav[key.name]))); return }
 		if (key.name === 'home') { select(0); return }
 		if (key.name === 'end') { select(last); return }
 		const map: Record<string, Action | undefined> = {n: 'nudge', c: 'rerun', a: 'approve', o: 'open', return: 'open', m: 'merge', f: 'copyfail', i: 'review'}
@@ -442,6 +476,15 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 		[count(r => r.state === 'queued'), 'queued', QUEUE],
 	]
 	const hint = view.startsWith('claude:') ? '↑↓ PgUp/PgDn scroll · o open PR · x close tab · Esc back' : tab === 'mine' ? 'n nudge · c rerun CI · f copy fail · m merge · o open · i claude review' : 'a approve · o open · i claude review'
+	const summaryLine = (
+		<>
+			{loading || data[tab] === null ? <Spinner /> : <span> </span>}
+			<span attributes={TextAttributes.BOLD}> {list.length} {tab === 'mine' ? 'open' : 'to review'}</span>
+			{summary.filter(([n]) => n > 0).map(([n, label, fg]) => <span key={label} fg={fg}> · {n} {label}</span>)}
+			{pageCount > 1 ? <span fg={GRAY}> · page {current + 1}/{pageCount}</span> : null}
+			{narrow ? null : <span fg={GRAY}> · {repos.join(' ')}{updatedAt ? ` · ${updatedAt.toTimeString().slice(0, 5)}` : ''}</span>}
+		</>
+	)
 	const tabLabel = (t: Tab) => {
 		const name = t === 'mine' ? 'Mine' : 'To review'
 		return t === tab && data[t] ? ` ${name} ${data[t]!.length} ` : ` ${name} `
@@ -455,19 +498,14 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 				{Object.entries(reviews).map(([id, rv]) => (
 					<box key={id} marginLeft={2}><TabButton label={` ${rv.status === 'running' ? '◌' : rv.status === 'error' ? '✗' : '✓'} #${rv.pr.number} `} color={PURPLE} active={view === id} flash={pressed === `tab:${id}`} onPress={() => { press(`tab:${id}`); setView(id) }} /></box>
 				))}
-				{tab === 'mine' ? <box marginLeft={4}><Button label=" nudge all " color={BUTTON_BG.cyan} pressed={pressed === 'nudgeAll'} onPress={() => { press('nudgeAll'); nudgeAll() }} /></box> : null}
-				{list.some(pr => pr.ci === 'FAILURE' || pr.ci === 'ERROR' || pr.unresolved.length > 0 || pr.mergeable === 'CONFLICTING') ? <box marginLeft={1}><Button label=" copy all fails " color={BUTTON_BG.red} pressed={pressed === 'copyFailAll'} onPress={() => { press('copyFailAll'); copyFailAll() }} /></box> : null}
-				<box marginLeft={1}><Button label={compact ? ' full view ' : ' compact '} color={'#c9c9c9'} pressed={pressed === 'compact'} onPress={() => { press('compact'); setCompact(c => !c) }} /></box>
+				{!narrow && tab === 'mine' ? <box marginLeft={4}><Button label=" nudge all " color={BUTTON_BG.cyan} pressed={pressed === 'nudgeAll'} onPress={() => { press('nudgeAll'); nudgeAll() }} /></box> : null}
+				{!narrow && list.some(pr => pr.ci === 'FAILURE' || pr.ci === 'ERROR' || pr.unresolved.length > 0 || pr.mergeable === 'CONFLICTING') ? <box marginLeft={1}><Button label=" copy all fails " color={BUTTON_BG.red} pressed={pressed === 'copyFailAll'} onPress={() => { press('copyFailAll'); copyFailAll() }} /></box> : null}
+				{narrow ? null : <box marginLeft={1}><Button label={compact ? ' full view ' : ' compact '} color={'#c9c9c9'} pressed={pressed === 'compact'} onPress={() => { press('compact'); setCompact(c => !c) }} /></box>}
 			</box>
-			<box border borderStyle="rounded" borderColor={ACCENT} paddingLeft={1} paddingRight={1} height={3}>
-				<text {...LINE}>
-					{loading || data[tab] === null ? <Spinner /> : <span> </span>}
-					<span attributes={TextAttributes.BOLD}> {list.length} {tab === 'mine' ? 'open' : 'to review'}</span>
-					{summary.filter(([n]) => n > 0).map(([n, label, fg]) => <span key={label} fg={fg}> · {n} {label}</span>)}
-					{pageCount > 1 ? <span fg={GRAY}> · page {current + 1}/{pageCount}</span> : null}
-					<span fg={GRAY}> · {repos.join(' ')}{updatedAt ? ` · ${updatedAt.toTimeString().slice(0, 5)}` : ''}</span>
+			{narrow ? <text {...LINE}>{summaryLine}</text> : <box border borderStyle="rounded" borderColor={ACCENT} paddingLeft={1} paddingRight={1} height={3}>
+				<text {...LINE}>{summaryLine}
 				</text>
-			</box>
+			</box>}
 			{retryAt ? <text fg={AMBER} {...LINE}>GitHub rate limit hit · retrying at {new Date(retryAt).toTimeString().slice(0, 8)}</text> : error ? <text fg={DANGER} {...LINE}>{error}</text> : null}
 			{view.startsWith('claude:') && reviews[view] ? <ReviewPane ref={reviewScroll} review={reviews[view]} width={cols} /> : (
 			<box flexDirection="column" flexGrow={1}>
@@ -475,9 +513,9 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 					<box key={ri} flexDirection="row">
 						{row.map((pr, ci) => (
 							<box key={pr.url} marginLeft={ci > 0 ? GAP : 0}>
-								{compact
+								{compact && !narrow
 									? <CompactCard pr={pr} ready={ready.get(pr)!} tab={tab} selected={pr === selPr} onSelect={selectPr} />
-									: <Card pr={pr} ready={ready.get(pr)!} width={layout.w} tab={tab} busy={busy[pr.url]} selected={pr === selPr} pressed={pressed?.startsWith(pr.url + ':') ? (pressed.slice(pr.url.length + 1) as Action) : undefined} onAction={act} onSelect={selectPr} />}
+									: <Card pr={pr} ready={ready.get(pr)!} width={layout.w} tab={tab} narrow={narrow} busy={busy[pr.url]} selected={pr === selPr} pressed={pressed?.startsWith(pr.url + ':') ? (pressed.slice(pr.url.length + 1) as Action) : undefined} onAction={act} onSelect={selectPr} />}
 							</box>
 						))}
 					</box>
@@ -485,10 +523,10 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 			</box>
 			)}
 			<box flexDirection="column" height={2}>
-				<text fg={GRAY} {...LINE}>
+				{narrow ? <text fg={GRAY} {...LINE}>{view.startsWith('claude:') ? 'jk scroll · o open · x close · Esc' : `${tab === 'mine' ? 'n c f m o i' : 'a o i'} · N F · Tab · r · q`}</text> : <text fg={GRAY} {...LINE}>
 					<span attributes={TextAttributes.BOLD}>↑↓←→</span> select · <span attributes={TextAttributes.BOLD}>Esc</span> clear · {hint}{tab === 'mine' ? <span> · <span attributes={TextAttributes.BOLD}>N</span> nudge all</span> : null} · <span attributes={TextAttributes.BOLD}>F</span> copy all fails · <span attributes={TextAttributes.BOLD}>PgUp/PgDn</span> page · <span attributes={TextAttributes.BOLD}>Tab</span> switch · <span attributes={TextAttributes.BOLD}>v</span> {compact ? 'full' : 'compact'} · <span attributes={TextAttributes.BOLD}>r</span> refresh · <span attributes={TextAttributes.BOLD}>q</span> quit · every {interval}s
-				</text>
-				<text {...LINE}>{compact && selPr ? <span fg={stateColor(ready.get(selPr)!)}>#{selPr.number} {selPr.title}{busy[selPr.url] ? `  ${busy[selPr.url]}` : ''}</span> : ' '}</text>
+				</text>}
+				<text {...LINE}>{(compact || narrow) && selPr ? <span fg={stateColor(ready.get(selPr)!)}>#{selPr.number} {selPr.title}{busy[selPr.url] ? `  ${busy[selPr.url]}` : ''}</span> : ' '}</text>
 			</box>
 			{toast ? (() => {
 				const bad = toast.startsWith('✗') || toast.startsWith('Merge failed')
