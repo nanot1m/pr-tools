@@ -74,22 +74,18 @@ function buttonsFor(pr: PR, tab: Tab, r: Readiness): Button[] {
 }
 
 function Button({label, color, pressed, onPress}: {label: string; color: string; pressed: boolean; onPress: () => void}) {
-	const [down, setDown] = useState(false)
-	const active = pressed || down
 	return (
-		<box onMouseDown={() => setDown(true)} onMouseUp={() => { if (down) onPress(); setDown(false) }} onMouseOut={() => setDown(false)}>
-			<text fg={active ? color : '#000000'} bg={active ? '#000000' : color} attributes={TextAttributes.BOLD}>{active ? `▸${label.trim()}◂` : label}</text>
+		<box onMouseDown={onPress}>
+			<text fg={pressed ? color : '#000000'} bg={pressed ? '#000000' : color} attributes={TextAttributes.BOLD}>{pressed ? `▸${label.trim()}◂` : label}</text>
 		</box>
 	)
 }
 
 function TabButton({label, color, active, flash, onPress}: {label: string; color: string; active: boolean; flash: boolean; onPress: () => void}) {
-	const [down, setDown] = useState(false)
-	const pressed = down || flash
-	const fg = pressed ? (active ? color : '#ffffff') : active ? '#ffffff' : color
-	const bg = pressed ? (active ? '#ffffff' : color) : active ? color : undefined
+	const fg = flash ? (active ? color : '#ffffff') : active ? '#ffffff' : color
+	const bg = flash ? (active ? '#ffffff' : color) : active ? color : undefined
 	return (
-		<box onMouseDown={() => setDown(true)} onMouseUp={() => { if (down) onPress(); setDown(false) }} onMouseOut={() => setDown(false)}>
+		<box onMouseDown={onPress}>
 			<text fg={fg} bg={bg} attributes={TextAttributes.BOLD}>{label}</text>
 		</box>
 	)
