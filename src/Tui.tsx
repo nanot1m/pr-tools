@@ -15,7 +15,7 @@ const COMPACT_W = 12
 const COMPACT_H = 6
 const CHROME_H = 1 + 3 + 3
 const NARROW_W = 50
-const NARROW_CHROME_H = 1 + 1 + 3
+const NARROW_CHROME_H = 1 + 1 + 1 + 3
 
 type Tab = 'mine' | 'review'
 type Action = 'nudge' | 'rerun' | 'approve' | 'open' | 'merge' | 'copyfail' | 'review'
@@ -518,6 +518,13 @@ export function Tui({repos, interval, repoDirs}: {repos: string[]; interval: num
 				))}
 			</box>
 			)}
+			{narrow && !view.startsWith('claude:') ? (
+				<box flexDirection="row" height={1}>
+					<Button label=" ◂ prev " color={current > 0 ? BUTTON_BG.cyan : '#5a5a5a'} pressed={pressed === 'pagePrev'} onPress={() => { press('pagePrev'); setPage(p => ({...p, [tab]: Math.max(0, p[tab] - 1)})) }} />
+					<text fg={GRAY} {...LINE}>  {current + 1}/{pageCount}  </text>
+					<Button label=" next ▸ " color={current < pageCount - 1 ? BUTTON_BG.cyan : '#5a5a5a'} pressed={pressed === 'pageNext'} onPress={() => { press('pageNext'); setPage(p => ({...p, [tab]: Math.min(pageCount - 1, p[tab] + 1)})) }} />
+				</box>
+			) : null}
 			<box flexDirection="column" height={2}>
 				{narrow ? <text fg={GRAY} {...LINE}>{view.startsWith('claude:') ? 'jk scroll · o open · x close · Esc' : `${tab === 'mine' ? 'n c f m o i' : 'a o i'} · N F · Tab · r · q`}</text> : <text fg={GRAY} {...LINE}>
 					<span attributes={TextAttributes.BOLD}>↑↓←→</span> select · <span attributes={TextAttributes.BOLD}>Esc</span> clear · {hint}{tab === 'mine' ? <span> · <span attributes={TextAttributes.BOLD}>N</span> nudge all</span> : null} · <span attributes={TextAttributes.BOLD}>F</span> copy all fails · <span attributes={TextAttributes.BOLD}>PgUp/PgDn</span> page · <span attributes={TextAttributes.BOLD}>Tab</span> switch · <span attributes={TextAttributes.BOLD}>v</span> {compact ? 'full' : 'compact'} · <span attributes={TextAttributes.BOLD}>r</span> refresh · <span attributes={TextAttributes.BOLD}>q</span> quit · every {interval}s
